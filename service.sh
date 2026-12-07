@@ -1,0 +1,100 @@
+#!/system/bin/sh
+MODDIR=${0%/*}
+LOG_FILE="/data/local/tmp/feka-perf.log"
+PID_FILE="/data/local/tmp/feka-wifi-watch.pid"
+
+exec >> "$LOG_FILE" 2>&1
+echo "=== [$(date)] feka-perf Service Started ==="
+
+while [ "$(getprop sys.boot_completed)" != "1" ]; do
+    sleep 2
+done
+sleep 6
+
+# 1. Ensure WCNSS_qcom_cfg.ini override is active even if overlay didn't mount it
+CFG="$MODDIR/system/vendor/etc/wifi/WCNSS_qcom_cfg.ini"
+TARGET="/vendor/etc/wifi/WCNSS_qcom_cfg.ini"
+if [ -f "$CFG" ] && ! cmp -s "$CFG" "$TARGET" 2>/dev/null; then
+    chcon u:object_r:vendor_configs_file:s0 "$CFG" 2>/dev/null || true
+    mount --bind "$CFG" "$TARGET" 2>/dev/null
+fi
+
+# 2. CPU & GPU Governors (Schedutil EAS & full hardware clocks)
+for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$policy" ] || continue
+    [ -w "$policy/scaling_governor" ] && echo "schedutil" > "$policy/scaling_governor" 2>/dev/null
+    [ -f "$policy/schedutil/rate_limit_us" ] && echo 1000 > "$policy/schedutil/rate_limit_us" 2>/dev/null
+done
+
+[ -f /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq ] && echo 3187200 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
+[ -f /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq ] && echo 2419200 > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
+[ -f /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ] && echo 1804800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null
+
+if [ -f /sys/class/kgsl/kgsl-3d0/max_gpuclk ]; then
+    echo 670000000 > /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null
+fi
+if [ -f /sys/class/kgsl/kgsl-3d0/devfreq/governor ]; then
+    echo "msm-adreno-tz" > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null
+fi
+echo "[+] CPU schedutil & GPU clocks configured."
+
+# 3. Charging Headroom (one-shot, respects thermal_daemon above threshold)
+if [ -f /sys/class/power_supply/battery/restricted_charging ]; then
+    echo 0 > /sys/class/power_supply/battery/restricted_charging 2>/dev/null
+fi
+if [ -f /sys/class/power_supply/battery/constant_charge_current_max ]; then
+    chmod 644 /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null
+    echo 3000000 > /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null
+fi
+
+# 4. Storage UFS 3.1 I/O & Memory Tuning
+for queue in /sys/block/sd*/queue; do
+    [ -d "$queue" ] || continue
+    if grep -q "deadline" "$queue/scheduler" 2>/dev/null; then
+        echo "deadline" > "$queue/scheduler" 2>/dev/null
+    elif grep -q "noop" "$queue/scheduler" 2>/dev/null; then
+        echo "noop" > "$queue/scheduler" 2>/dev/null
+    fi
+    echo 128 > "$queue/read_ahead_kb" 2>/dev/null
+    echo 0 > "$queue/iostats" 2>/dev/null
+done
+
+sysctl -w vm.swappiness=60 2>/dev/null
+sysctl -w vm.vfs_cache_pressure=100 2>/dev/null
+sysctl -w vm.dirty_ratio=15 2>/dev/null
+sysctl -w vm.dirty_background_ratio=5 2>/dev/null
+echo "[+] Storage & VM parameters configured."
+
+# 5. Low-Latency Network Stack (BBR + FQ-CoDel + Power Save Off)
+sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
+sysctl -w net.core.default_qdisc=fq_codel 2>/dev/null
+sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null
+sysctl -w net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null
+sysctl -w net.ipv4.tcp_notsent_lowat=16384 2>/dev/null
+sysctl -w net.ipv4.tcp_ecn=0 2>/dev/null
+sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
+
+if [ -x /system/bin/iw ]; then
+    /system/bin/iw dev wlan0 set power_save off 2>/dev/null
+
+    # Stop previous watcher if service.sh was re-run manually
+    if [ -f "$PID_FILE" ]; then
+        OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
+        [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null
+    fi
+
+    # Event-driven watcher (0% idle CPU): keeps Wi-Fi power_save off after reconnect/toggle
+    (
+        echo $$ > "$PID_FILE"
+        /system/bin/iw event 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+                *connected*|*assoc*|*new\ station*)
+                    sleep 1
+                    /system/bin/iw dev wlan0 set power_save off 2>/dev/null
+                    ;;
+            esac
+        done
+    ) >/dev/null 2>&1 &
+fi
+echo "[+] Network & event-driven Wi-Fi power_save guard configured."
+echo "=== feka-perf Service Loaded Successfully! ==="

@@ -1,0 +1,30 @@
+name: Package feka-perf KernelSU Module
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+
+jobs:
+  package:
+    name: Build Flashable Module ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Package Module ZIP
+        run: |
+          VERSION=$(grep '^version=' module.prop | cut -d= -f2)
+          ZIP_NAME="feka-perf-munch-${VERSION}.zip"
+          zip -r9 "$ZIP_NAME" META-INF system customize.sh module.prop post-fs-data.sh service.sh uninstall.sh
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload Module Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: feka-perf-munch-module
+          path: ${{ env.ZIP_NAME }}

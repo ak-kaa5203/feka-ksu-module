@@ -1,0 +1,6 @@
+id=feka-perf
+name=feka Wi-Fi & Performance (munch)
+version=v1.0
+versionCode=1
+author=ak-kaa5203
+description=Unified POCO F4 (munch) Wi-Fi low-latency config, event-driven power_save off, CPU schedutil/GPU/UFS deadline & BBR+FQ-CoDel tuning for feka Kernel.
