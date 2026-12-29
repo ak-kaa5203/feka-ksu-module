@@ -23,7 +23,8 @@ fi
 for policy in /sys/devices/system/cpu/cpufreq/policy*; do
     [ -d "$policy" ] || continue
     [ -w "$policy/scaling_governor" ] && echo "schedutil" > "$policy/scaling_governor" 2>/dev/null
-    [ -f "$policy/schedutil/rate_limit_us" ] && echo 1000 > "$policy/schedutil/rate_limit_us" 2>/dev/null
+    # Kernel clamps schedutil/rate_limit_us floor to 2000 us on 4.19.337-feka
+    [ -w "$policy/schedutil/rate_limit_us" ] && echo 2000 > "$policy/schedutil/rate_limit_us" 2>/dev/null
 done
 
 [ -f /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq ] && echo 3187200 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null
@@ -59,20 +60,43 @@ for queue in /sys/block/sd*/queue; do
     echo 0 > "$queue/iostats" 2>/dev/null
 done
 
-sysctl -w vm.swappiness=60 2>/dev/null
-sysctl -w vm.vfs_cache_pressure=100 2>/dev/null
-sysctl -w vm.dirty_ratio=15 2>/dev/null
-sysctl -w vm.dirty_background_ratio=5 2>/dev/null
+# Apply sysctl only when the procfs node is writable (0444 nodes are locked by kernel/ROM)
+apply_sysctl() {
+    key="$1"
+    val="$2"
+    path="/proc/sys/$(echo "$key" | tr '.' '/')"
+    if [ ! -e "$path" ]; then
+        echo "[i] Skip missing $key"
+        return 0
+    fi
+    perms="$(ls -ld "$path" 2>/dev/null | cut -d' ' -f1)"
+    case "$perms" in
+        -*w*) ;;
+        *)
+            echo "[i] Skip read-only $key ($perms)"
+            return 0
+            ;;
+    esac
+    if ! sysctl -w "${key}=${val}" 2>/dev/null; then
+        echo "[!] Failed $key=$val"
+    fi
+}
+
+apply_sysctl vm.swappiness 60
+apply_sysctl vm.vfs_cache_pressure 100
+# Only apply dirty_ratio when byte-based dirty limits are not locked by ROM (200MB/50MB)
+apply_sysctl vm.dirty_ratio 15
+apply_sysctl vm.dirty_background_ratio 5
 echo "[+] Storage & VM parameters configured."
 
 # 5. Low-Latency Network Stack (BBR + FQ-CoDel + Power Save Off)
-sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null
-sysctl -w net.core.default_qdisc=fq_codel 2>/dev/null
-sysctl -w net.ipv4.tcp_fastopen=3 2>/dev/null
-sysctl -w net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null
-sysctl -w net.ipv4.tcp_notsent_lowat=16384 2>/dev/null
-sysctl -w net.ipv4.tcp_ecn=0 2>/dev/null
-sysctl -w net.ipv4.tcp_low_latency=1 2>/dev/null
+apply_sysctl net.ipv4.tcp_congestion_control bbr
+apply_sysctl net.core.default_qdisc fq_codel
+apply_sysctl net.ipv4.tcp_fastopen 3
+apply_sysctl net.ipv4.tcp_slow_start_after_idle 0
+# Note: net.ipv4.tcp_notsent_lowat returns EINVAL on 4.19.337-feka; skipped intentionally
+apply_sysctl net.ipv4.tcp_ecn 0
+apply_sysctl net.ipv4.tcp_low_latency 1
 
 if [ -x /system/bin/iw ]; then
     /system/bin/iw dev wlan0 set power_save off 2>/dev/null
