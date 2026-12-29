@@ -39,13 +39,13 @@ if [ -f /sys/class/kgsl/kgsl-3d0/devfreq/governor ]; then
 fi
 echo "[+] CPU schedutil & GPU clocks configured."
 
-# 3. Charging Headroom (one-shot, respects thermal_daemon above threshold)
+# 3. Charging Headroom (battery-friendly 2.0A cap for degraded cell; respects thermal_daemon)
 if [ -f /sys/class/power_supply/battery/restricted_charging ]; then
     echo 0 > /sys/class/power_supply/battery/restricted_charging 2>/dev/null
 fi
 if [ -f /sys/class/power_supply/battery/constant_charge_current_max ]; then
     chmod 644 /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null
-    echo 3000000 > /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null
+    echo 2000000 > /sys/class/power_supply/battery/constant_charge_current_max 2>/dev/null
 fi
 
 # 4. Storage UFS 3.1 I/O & Memory Tuning
@@ -99,26 +99,57 @@ apply_sysctl net.ipv4.tcp_ecn 0
 apply_sysctl net.ipv4.tcp_low_latency 1
 
 if [ -x /system/bin/iw ]; then
-    /system/bin/iw dev wlan0 set power_save off 2>/dev/null
-
-    # Stop previous watcher if service.sh was re-run manually
+    # Stop previous watcher cleanly (including child processes) if service.sh is re-run
     if [ -f "$PID_FILE" ]; then
         OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
-        [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null
+        if [ -n "$OLD_PID" ]; then
+            kill "$OLD_PID" 2>/dev/null
+        fi
     fi
 
-    # Event-driven watcher (0% idle CPU): keeps Wi-Fi power_save off after reconnect/toggle
+    # Balanced Wi-Fi power-save policy:
+    # - Keep power_save OFF only while screen is awake AND a tracked game is running
+    # - Keep power_save ON when idle or screen off to save battery
+    GAME_PKGS="com.mobile.legends com.tencent.igfit com.xd.xdtglobal.gp air.com.aqw.spider"
+
+    apply_wifi_ps() {
+        desired="$1"
+        cur=$(/system/bin/iw dev wlan0 get power_save 2>/dev/null | awk '{print $NF}')
+        if [ "$cur" != "$desired" ]; then
+            /system/bin/iw dev wlan0 set power_save "$desired" 2>/dev/null
+        fi
+    }
+
+    screen_awake() {
+        if [ -r /sys/class/backlight/panel0-backlight/brightness ]; then
+            b=$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null)
+            [ "${b:-0}" -gt 0 ] 2>/dev/null && return 0 || return 1
+        fi
+        dumpsys power 2>/dev/null | grep -q "mWakefulness=Awake"
+    }
+
+    game_running() {
+        # shellcheck disable=SC2086
+        pidof $GAME_PKGS >/dev/null 2>&1
+    }
+
+    desired_wifi_ps() {
+        if screen_awake && game_running; then
+            echo "off"
+        else
+            echo "on"
+        fi
+    }
+
+    apply_wifi_ps "$(desired_wifi_ps)"
+
     (
         echo $$ > "$PID_FILE"
-        /system/bin/iw event 2>/dev/null | while IFS= read -r line; do
-            case "$line" in
-                *connected*|*assoc*|*new\ station*)
-                    sleep 1
-                    /system/bin/iw dev wlan0 set power_save off 2>/dev/null
-                    ;;
-            esac
+        while true; do
+            apply_wifi_ps "$(desired_wifi_ps)"
+            sleep 10
         done
     ) >/dev/null 2>&1 &
 fi
-echo "[+] Network & event-driven Wi-Fi power_save guard configured."
+echo "[+] Network & balanced game-aware Wi-Fi power_save watcher configured."
 echo "=== feka-perf Service Loaded Successfully! ==="
