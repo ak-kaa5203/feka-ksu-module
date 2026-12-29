@@ -144,12 +144,12 @@ if [ -x /system/bin/iw ]; then
     apply_wifi_ps "$(desired_wifi_ps)"
 
     (
-        echo $$ > "$PID_FILE"
         while true; do
             apply_wifi_ps "$(desired_wifi_ps)"
             sleep 10
         done
     ) >/dev/null 2>&1 &
+    echo $! > "$PID_FILE"
 fi
 echo "[+] Network & balanced game-aware Wi-Fi power_save watcher configured."
 echo "=== feka-perf Service Loaded Successfully! ==="
